@@ -230,6 +230,8 @@ libnautilus_sources = [
   'nautilus-sidebar-row.h',
   'nautilus-signaller.c',
   'nautilus-signaller.h',
+  'nautilus-smart-view-button.c',
+  'nautilus-smart-view-button.h',
   'nautilus-star-cell.c',
   'nautilus-star-cell.h',
   'nautilus-starred-directory.c',

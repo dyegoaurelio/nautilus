@@ -1,0 +1,12 @@
+using Gtk 4.0;
+using Adw 1;
+
+template $NautilusSmartViewButton: Adw.Bin {
+  child: ToggleButton {
+    icon-name: "view-grid-symbolic";
+    tooltip-text: _("Smart View — grid sorted by newest");
+    action-name: "slot.smart-view";
+    halign: center;
+    valign: center;
+  };
+}

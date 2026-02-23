@@ -122,4 +122,7 @@ void nautilus_window_slot_back_or_forward                  (NautilusWindowSlot *
                                                             gboolean            back,
                                                             guint               distance);
 
+gboolean nautilus_window_slot_get_smart_view_eligible       (NautilusWindowSlot *self);
+gboolean nautilus_window_slot_get_smart_view_active         (NautilusWindowSlot *self);
+
 void free_navigation_state                                 (gpointer data);

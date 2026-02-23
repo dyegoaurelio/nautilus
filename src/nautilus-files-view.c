@@ -560,6 +560,12 @@ on_sort_action_state_changed (GActionGroup *action_group,
     const gchar *target_name;
     gboolean reversed;
 
+    /* Don't persist sort changes caused by Smart View override */
+    if (self->slot != NULL && nautilus_window_slot_get_smart_view_active (self->slot))
+    {
+        return;
+    }
+
     g_variant_get (value, "(&sb)", &target_name, &reversed);
 
     nautilus_file_set_metadata (self->directory_as_file,

@@ -68,6 +68,8 @@ enum
     PROP_TOOLTIP,
     PROP_ALLOW_STOP,
     PROP_TITLE,
+    PROP_SMART_VIEW_ELIGIBLE,
+    PROP_SMART_VIEW_ACTIVE,
     NUM_PROPERTIES
 };
 
@@ -148,6 +150,10 @@ struct _NautilusWindowSlot
     gboolean tried_mount;
     guint default_view_id;
 
+    /* Smart View override state */
+    gboolean smart_view_active;
+    GHashTable *smart_view_paths;  /* set of path strings where smart view is ON */
+
     /* Menus */
     GMenuModel *extensions_background_menu;
     GMenuModel *templates_menu;
@@ -187,6 +193,52 @@ static void nautilus_window_slot_set_viewed_file (NautilusWindowSlot *self,
 static void nautilus_window_slot_go_up (NautilusWindowSlot *self);
 static void nautilus_window_slot_go_down (NautilusWindowSlot *self);
 static void update_back_forward_actions (NautilusWindowSlot *self);
+static void deactivate_smart_view (NautilusWindowSlot *self);
+
+static gboolean
+location_is_smart_view_eligible (GFile *location)
+{
+    if (location == NULL)
+    {
+        return FALSE;
+    }
+
+    /* Check ~/Downloads */
+    const char *download_dir = g_get_user_special_dir (G_USER_DIRECTORY_DOWNLOAD);
+    if (download_dir != NULL)
+    {
+        g_autoptr (GFile) download = g_file_new_for_path (download_dir);
+        if (g_file_equal (location, download))
+        {
+            return TRUE;
+        }
+    }
+
+    /* Check ~/Videos/Screencasts */
+    const char *videos_dir = g_get_user_special_dir (G_USER_DIRECTORY_VIDEOS);
+    if (videos_dir != NULL)
+    {
+        g_autoptr (GFile) screencasts = g_file_new_build_filename (videos_dir, "Screencasts", NULL);
+        if (g_file_equal (location, screencasts))
+        {
+            return TRUE;
+        }
+    }
+
+
+    /* Check ~/Pictures/Screenshots */
+    const char *pictures_dir = g_get_user_special_dir (G_USER_DIRECTORY_PICTURES);
+    if (pictures_dir != NULL)
+    {
+        g_autoptr (GFile) screenshots = g_file_new_build_filename (pictures_dir, "Screenshots", NULL);
+        if (g_file_equal (location, screenshots))
+        {
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
 
 void
 free_navigation_state (gpointer data)
@@ -339,7 +391,9 @@ nautilus_window_slot_sync_actions (NautilusWindowSlot *self)
      * because setting the search enabled or not actually opens a location */
     update_search_visible (self);
 
-    /* Files view mode */
+    /* Files view mode — use set_state (not change_state) to sync the action
+     * state to the current view without triggering the change_state handler,
+     * which would save to GSettings and deactivate smart view. */
     guint view_id = nautilus_files_view_get_view_id (self->content_view);
     is_network_view = view_id == NAUTILUS_VIEW_NETWORK_ID;
     action = g_action_map_lookup_action (G_ACTION_MAP (self->slot_action_group), "files-view-mode");
@@ -347,10 +401,39 @@ nautilus_window_slot_sync_actions (NautilusWindowSlot *self)
     if (g_action_get_enabled (action))
     {
         variant = g_variant_new_uint32 (view_id);
-        g_action_change_state (action, variant);
+        g_simple_action_set_state (G_SIMPLE_ACTION (action), variant);
     }
     action = g_action_map_lookup_action (G_ACTION_MAP (self->slot_action_group), "files-view-mode-toggle");
     g_simple_action_set_enabled (G_SIMPLE_ACTION (action), !is_network_view);
+
+    /* Smart View */
+    gboolean eligible = location_is_smart_view_eligible (self->location);
+    action = g_action_map_lookup_action (G_ACTION_MAP (self->slot_action_group), "smart-view");
+    g_simple_action_set_enabled (G_SIMPLE_ACTION (action), eligible);
+
+    /* Check if this location was previously toggled on */
+    gboolean was_active = FALSE;
+    if (eligible && self->location != NULL)
+    {
+        g_autofree char *path = g_file_get_path (self->location);
+        if (path != NULL)
+        {
+            was_active = g_hash_table_contains (self->smart_view_paths, path);
+        }
+    }
+
+    if (was_active != self->smart_view_active)
+    {
+        self->smart_view_active = was_active;
+        g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_SMART_VIEW_ACTIVE]);
+    }
+
+    /* Always sync the action state to match.
+     * View ID is already handled by get_view_id_for_location().
+     * Sort override is applied in view_ended_loading(). */
+    g_simple_action_set_state (G_SIMPLE_ACTION (action), g_variant_new_boolean (self->smart_view_active));
+
+    g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_SMART_VIEW_ELIGIBLE]);
 }
 
 static void
@@ -846,6 +929,18 @@ nautilus_window_slot_get_property (GObject    *object,
         }
         break;
 
+        case PROP_SMART_VIEW_ELIGIBLE:
+        {
+            g_value_set_boolean (value, nautilus_window_slot_get_smart_view_eligible (self));
+        }
+        break;
+
+        case PROP_SMART_VIEW_ACTIVE:
+        {
+            g_value_set_boolean (value, nautilus_window_slot_get_smart_view_active (self));
+        }
+        break;
+
         default:
         {
             G_OBJECT_WARN_INVALID_PROPERTY_ID (object, property_id, pspec);
@@ -1138,6 +1233,9 @@ action_files_view_mode_toggle (GSimpleAction *action,
         return;
     }
 
+    /* User explicitly chose a different view, deactivate smart view */
+    deactivate_smart_view (self);
+
     current_view_id = nautilus_files_view_get_view_id (self->content_view);
     if (current_view_id == NAUTILUS_VIEW_LIST_ID)
     {
@@ -1165,9 +1263,103 @@ action_files_view_mode (GSimpleAction *action,
         return;
     }
 
+    /* User explicitly chose a different view, deactivate smart view */
+    deactivate_smart_view (self);
+
     change_files_view_mode (self, view_id);
 
     g_simple_action_set_state (action, value);
+}
+
+static void
+deactivate_smart_view (NautilusWindowSlot *self)
+{
+    if (!self->smart_view_active)
+    {
+        return;
+    }
+
+    self->smart_view_active = FALSE;
+
+    if (self->location != NULL)
+    {
+        g_autofree char *path = g_file_get_path (self->location);
+        if (path != NULL)
+        {
+            g_hash_table_remove (self->smart_view_paths, path);
+        }
+    }
+
+    GAction *smart_action = g_action_map_lookup_action (G_ACTION_MAP (self->slot_action_group),
+                                                        "smart-view");
+    g_simple_action_set_state (G_SIMPLE_ACTION (smart_action), g_variant_new_boolean (FALSE));
+    g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_SMART_VIEW_ACTIVE]);
+}
+
+static void
+action_smart_view (GSimpleAction *action,
+                   GVariant      *value,
+                   gpointer       user_data)
+{
+    NautilusWindowSlot *self = NAUTILUS_WINDOW_SLOT (user_data);
+    gboolean active = g_variant_get_boolean (value);
+
+    if (self->smart_view_active == active)
+    {
+        return;
+    }
+
+    g_autofree char *path = NULL;
+    if (self->location != NULL)
+    {
+        path = g_file_get_path (self->location);
+    }
+
+    if (active)
+    {
+        self->smart_view_active = TRUE;
+
+        if (path != NULL)
+        {
+            g_hash_table_add (self->smart_view_paths, g_strdup (path));
+        }
+
+        /* Switch to grid view without saving to GSettings */
+        if (NAUTILUS_IS_FILES_VIEW (self->content_view))
+        {
+            nautilus_window_slot_set_view_id (self, NAUTILUS_VIEW_GRID_ID);
+
+            /* Set sort to date_modified descending */
+            GActionGroup *view_action_group = nautilus_files_view_get_private_action_group (self->content_view);
+            if (view_action_group != NULL)
+            {
+                g_action_group_change_action_state (view_action_group,
+                                                    "sort",
+                                                    g_variant_new ("(sb)",
+                                                                   "date_modified",
+                                                                   TRUE));
+            }
+        }
+    }
+    else
+    {
+        self->smart_view_active = FALSE;
+
+        if (path != NULL)
+        {
+            g_hash_table_remove (self->smart_view_paths, path);
+        }
+
+        /* Restore default view */
+        if (NAUTILUS_IS_FILES_VIEW (self->content_view))
+        {
+            nautilus_window_slot_set_view_id (self, self->default_view_id);
+            nautilus_window_slot_queue_reload (self);
+        }
+    }
+
+    g_simple_action_set_state (action, value);
+    g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_SMART_VIEW_ACTIVE]);
 }
 
 static void
@@ -1250,6 +1442,7 @@ const GActionEntry slot_entries[] =
         .change_state = action_files_view_mode
     },
     { .name = "files-view-mode-toggle", .activate = action_files_view_mode_toggle },
+    { .name = "smart-view", .state = "false", .change_state = action_smart_view },
     { .name = "search-visible", .state = "false", .change_state = action_search_visible },
     { .name = "search-global", .state = "false", .change_state = action_search_global },
     { .name = "focus-search", .activate = action_focus_search },
@@ -1402,6 +1595,7 @@ nautilus_window_slot_init (NautilusWindowSlot *self)
                              G_CONNECT_SWAPPED);
 
     self->fd_holder = nautilus_fd_holder_new ();
+    self->smart_view_paths = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
 
     self->default_view_id = g_settings_get_enum (nautilus_preferences, NAUTILUS_PREFERENCES_DEFAULT_FOLDER_VIEWER);
     if (G_UNLIKELY (self->default_view_id != NAUTILUS_VIEW_LIST_ID &&
@@ -2648,6 +2842,45 @@ view_ended_loading (NautilusWindowSlot *self,
         self->needs_reload = FALSE;
     }
 
+    /* Apply Smart View override now that the view is fully loaded.
+     * We do this here (not during got_file_info / set_view_id) because
+     * calling nautilus_files_view_change inside the location-change
+     * callback chain can cause crashes due to inner view destruction
+     * while notifications are still being dispatched.
+     *
+     * The view switch guard (checking current view_id != GRID) prevents
+     * infinite re-entry: the switch triggers a new load cycle, but
+     * on the second call the view is already GRID, so only sort is applied. */
+    /* Apply Smart View override now that the view is fully loaded.
+     * We do this here (not during got_file_info / set_view_id) because
+     * calling nautilus_files_view_change inside the location-change
+     * callback chain can cause crashes due to inner view destruction
+     * while notifications are still being dispatched.
+     *
+     * The view switch guard (checking current view_id != GRID) prevents
+     * infinite re-entry: the switch triggers a new load cycle, but
+     * on the second call the view is already GRID, so only sort is applied. */
+    if (self->smart_view_active && view == self->content_view)
+    {
+        guint current_view_id = nautilus_files_view_get_view_id (self->content_view);
+        if (current_view_id != NAUTILUS_VIEW_GRID_ID)
+        {
+            nautilus_window_slot_set_view_id (self, NAUTILUS_VIEW_GRID_ID);
+        }
+        else
+        {
+            GActionGroup *view_action_group = nautilus_files_view_get_private_action_group (self->content_view);
+            if (view_action_group != NULL)
+            {
+                g_action_group_change_action_state (view_action_group,
+                                                    "sort",
+                                                    g_variant_new ("(sb)",
+                                                                   "date_modified",
+                                                                   TRUE));
+            }
+        }
+    }
+
     nautilus_window_slot_set_allow_stop (self, FALSE);
 
     nautilus_window_slot_set_loading (self, FALSE);
@@ -2780,6 +3013,7 @@ nautilus_window_slot_dispose (GObject *object)
     g_clear_object (&self->last_location_bookmark);
     g_clear_object (&self->slot_action_group);
     g_clear_object (&self->pending_search_query);
+    g_clear_pointer (&self->smart_view_paths, g_hash_table_destroy);
 
     g_cancellable_cancel (self->find_mount_cancellable);
     g_clear_object (&self->find_mount_cancellable);
@@ -2802,6 +3036,22 @@ nautilus_window_slot_finalize (GObject *object)
     g_clear_pointer (&self->title, g_free);
 
     G_OBJECT_CLASS (nautilus_window_slot_parent_class)->finalize (object);
+}
+
+gboolean
+nautilus_window_slot_get_smart_view_eligible (NautilusWindowSlot *self)
+{
+    g_return_val_if_fail (NAUTILUS_IS_WINDOW_SLOT (self), FALSE);
+
+    return location_is_smart_view_eligible (self->location);
+}
+
+gboolean
+nautilus_window_slot_get_smart_view_active (NautilusWindowSlot *self)
+{
+    g_return_val_if_fail (NAUTILUS_IS_WINDOW_SLOT (self), FALSE);
+
+    return self->smart_view_active;
 }
 
 static gboolean
@@ -2930,6 +3180,16 @@ nautilus_window_slot_class_init (NautilusWindowSlotClass *klass)
         g_param_spec_string ("title", "", "",
                              NULL,
                              G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
+
+    properties[PROP_SMART_VIEW_ELIGIBLE] =
+        g_param_spec_boolean ("smart-view-eligible", NULL, NULL,
+                              FALSE,
+                              G_PARAM_READABLE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS);
+
+    properties[PROP_SMART_VIEW_ACTIVE] =
+        g_param_spec_boolean ("smart-view-active", NULL, NULL,
+                              FALSE,
+                              G_PARAM_READABLE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS);
 
     g_object_class_install_properties (oclass, NUM_PROPERTIES, properties);
 

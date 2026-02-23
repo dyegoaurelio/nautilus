@@ -31,6 +31,7 @@
 #include "nautilus-history-controls.h"
 #include "nautilus-location-entry.h"
 #include "nautilus-pathbar.h"
+#include "nautilus-smart-view-button.h"
 #include "nautilus-view-controls.h"
 #include "nautilus-ui-utilities.h"
 #include "nautilus-window-slot.h"
@@ -255,6 +256,7 @@ static void
 nautilus_toolbar_init (NautilusToolbar *self)
 {
     g_type_ensure (NAUTILUS_TYPE_HISTORY_CONTROLS);
+    g_type_ensure (NAUTILUS_TYPE_SMART_VIEW_BUTTON);
     g_type_ensure (NAUTILUS_TYPE_VIEW_CONTROLS);
     g_type_ensure (NAUTILUS_TYPE_PATH_BAR);
     g_type_ensure (NAUTILUS_TYPE_LOCATION_ENTRY);
