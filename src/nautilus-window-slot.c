@@ -196,6 +196,12 @@ static void update_back_forward_actions (NautilusWindowSlot *self);
 static void deactivate_smart_view (NautilusWindowSlot *self);
 
 static gboolean
+smart_view_use_simple_grid (void)
+{
+    return g_getenv ("NAUTILUS_SMART_VIEW_SIMPLE_GRID") != NULL;
+}
+
+static gboolean
 location_is_smart_view_eligible (GFile *location)
 {
     if (location == NULL)
@@ -1290,6 +1296,11 @@ deactivate_smart_view (NautilusWindowSlot *self)
         }
     }
 
+    if (!smart_view_use_simple_grid () && self->content_view != NULL)
+    {
+        nautilus_files_view_set_date_grouping (self->content_view, FALSE);
+    }
+
     GAction *smart_action = g_action_map_lookup_action (G_ACTION_MAP (self->slot_action_group),
                                                         "smart-view");
     g_simple_action_set_state (G_SIMPLE_ACTION (smart_action), g_variant_new_boolean (FALSE));
@@ -1324,10 +1335,21 @@ action_smart_view (GSimpleAction *action,
             g_hash_table_add (self->smart_view_paths, g_strdup (path));
         }
 
-        /* Switch to grid view without saving to GSettings */
         if (NAUTILUS_IS_FILES_VIEW (self->content_view))
         {
-            nautilus_window_slot_set_view_id (self, NAUTILUS_VIEW_GRID_ID);
+            if (smart_view_use_simple_grid ())
+            {
+                /* Simple mode: grid view sorted by date descending */
+                nautilus_window_slot_set_view_id (self, NAUTILUS_VIEW_GRID_ID);
+            }
+            else
+            {
+                /* Default: list view with date-grouped sections.
+                 * GtkGridView doesn't support section headers yet.
+                 * Switch to list view until GTK MR !6002 lands:
+                 * https://gitlab.gnome.org/GNOME/gtk/-/merge_requests/6002 */
+                nautilus_window_slot_set_view_id (self, NAUTILUS_VIEW_LIST_ID);
+            }
 
             /* Set sort to date_modified descending */
             GActionGroup *view_action_group = nautilus_files_view_get_private_action_group (self->content_view);
@@ -1338,6 +1360,11 @@ action_smart_view (GSimpleAction *action,
                                                     g_variant_new ("(sb)",
                                                                    "date_modified",
                                                                    TRUE));
+            }
+
+            if (!smart_view_use_simple_grid ())
+            {
+                nautilus_files_view_set_date_grouping (self->content_view, TRUE);
             }
         }
     }
@@ -1353,6 +1380,11 @@ action_smart_view (GSimpleAction *action,
         /* Restore default view */
         if (NAUTILUS_IS_FILES_VIEW (self->content_view))
         {
+            if (!smart_view_use_simple_grid ())
+            {
+                nautilus_files_view_set_date_grouping (self->content_view, FALSE);
+            }
+
             nautilus_window_slot_set_view_id (self, self->default_view_id);
             nautilus_window_slot_queue_reload (self);
         }
@@ -2252,6 +2284,30 @@ got_file_info_for_view_selection_callback (NautilusFile *file,
     {
         guint view_id = nautilus_window_slot_get_view_id_for_location (self, location);
 
+        /* If leaving a smart-view folder, clear date grouping and the
+         * active flag BEFORE the view switch.  The sort action state
+         * may still carry the smart-view override, but
+         * update_sort_order_from_metadata_and_preferences() will
+         * correct it from the new directory's metadata once loading
+         * begins — always before any files are displayed. */
+        if (self->smart_view_active && self->content_view != NULL)
+        {
+            g_autofree char *path = g_file_get_path (location);
+            gboolean new_is_smart = (path != NULL &&
+                                     g_hash_table_contains (self->smart_view_paths, path));
+
+            if (!new_is_smart)
+            {
+                if (!smart_view_use_simple_grid ())
+                {
+                    nautilus_files_view_set_date_grouping (self->content_view, FALSE);
+                }
+
+                self->smart_view_active = FALSE;
+                g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_SMART_VIEW_ACTIVE]);
+            }
+        }
+
         if (self->content_view != NULL)
         {
             nautilus_window_slot_set_view_id (self, view_id);
@@ -2846,38 +2902,35 @@ view_ended_loading (NautilusWindowSlot *self,
      * We do this here (not during got_file_info / set_view_id) because
      * calling nautilus_files_view_change inside the location-change
      * callback chain can cause crashes due to inner view destruction
-     * while notifications are still being dispatched.
-     *
-     * The view switch guard (checking current view_id != GRID) prevents
-     * infinite re-entry: the switch triggers a new load cycle, but
-     * on the second call the view is already GRID, so only sort is applied. */
-    /* Apply Smart View override now that the view is fully loaded.
-     * We do this here (not during got_file_info / set_view_id) because
-     * calling nautilus_files_view_change inside the location-change
-     * callback chain can cause crashes due to inner view destruction
-     * while notifications are still being dispatched.
-     *
-     * The view switch guard (checking current view_id != GRID) prevents
-     * infinite re-entry: the switch triggers a new load cycle, but
-     * on the second call the view is already GRID, so only sort is applied. */
+     * while notifications are still being dispatched. */
     if (self->smart_view_active && view == self->content_view)
     {
+        gboolean use_grid = smart_view_use_simple_grid ();
+        guint target_view_id = use_grid ? NAUTILUS_VIEW_GRID_ID : NAUTILUS_VIEW_LIST_ID;
         guint current_view_id = nautilus_files_view_get_view_id (self->content_view);
-        if (current_view_id != NAUTILUS_VIEW_GRID_ID)
+
+        if (current_view_id != target_view_id)
         {
-            nautilus_window_slot_set_view_id (self, NAUTILUS_VIEW_GRID_ID);
+            nautilus_window_slot_set_view_id (self, target_view_id);
         }
-        else
+
+        /* Always apply sort after the potential view switch.
+         * nautilus_files_view_change is synchronous and does not trigger a new
+         * load cycle, so we cannot rely on a second view_ended_loading call. */
+        GActionGroup *view_action_group =
+            nautilus_files_view_get_private_action_group (self->content_view);
+        if (view_action_group != NULL)
         {
-            GActionGroup *view_action_group = nautilus_files_view_get_private_action_group (self->content_view);
-            if (view_action_group != NULL)
-            {
-                g_action_group_change_action_state (view_action_group,
-                                                    "sort",
-                                                    g_variant_new ("(sb)",
-                                                                   "date_modified",
-                                                                   TRUE));
-            }
+            g_action_group_change_action_state (view_action_group,
+                                                "sort",
+                                                g_variant_new ("(sb)",
+                                                               "date_modified",
+                                                               TRUE));
+        }
+
+        if (!use_grid)
+        {
+            nautilus_files_view_set_date_grouping (self->content_view, TRUE);
         }
     }
 

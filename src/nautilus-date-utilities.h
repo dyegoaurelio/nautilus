@@ -12,6 +12,12 @@
 void
 nautilus_date_setup_preferences (void);
 
+gint
+nautilus_date_get_group_key (GDateTime *timestamp);
+
+char *
+nautilus_date_get_group_label (GDateTime *timestamp);
+
 char *
 nautilus_date_to_str (GDateTime *timestamp,
                       gboolean   use_short_format);

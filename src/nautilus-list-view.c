@@ -15,9 +15,11 @@
 #include "nautilus-list-view.h"
 
 #include "nautilus-column-chooser.h"
+#include "nautilus-date-utilities.h"
 #include "nautilus-column-utilities.h"
 #include "nautilus-directory.h"
 #include "nautilus-file.h"
+#include "nautilus-file-private.h"
 #include "nautilus-file-utilities.h"
 #include "nautilus-global-preferences.h"
 #include "nautilus-label-cell.h"
@@ -54,6 +56,8 @@ struct _NautilusListView
     GHashTable *factory_to_column_map;
 
     GtkSorter *view_model_sorter;
+
+    GtkListItemFactory *date_header_factory;
 };
 
 G_DEFINE_TYPE (NautilusListView, nautilus_list_view, NAUTILUS_TYPE_LIST_BASE)
@@ -1074,6 +1078,7 @@ on_model_changed (NautilusListView *self)
 {
     NautilusViewModel *model = nautilus_list_base_get_model (NAUTILUS_LIST_BASE (self));
 
+
     if (model != NULL)
     {
         g_autoptr (GtkMultiSorter) sorter = gtk_multi_sorter_new ();
@@ -1094,6 +1099,131 @@ on_model_changed (NautilusListView *self)
     }
 
     gtk_column_view_set_model (self->view_ui, GTK_SELECTION_MODEL (model));
+}
+
+/* Used as the main sorter component (receives NautilusViewItem directly,
+ * because nautilus_view_model_set_sorter wraps it in GtkTreeListRowSorter). */
+static gint
+sort_by_date_group (gconstpointer a,
+                    gconstpointer b,
+                    gpointer      user_data)
+{
+    NautilusFile *file_a = nautilus_view_item_get_file ((NautilusViewItem *) a);
+    NautilusFile *file_b = nautilus_view_item_get_file ((NautilusViewItem *) b);
+
+    g_autoptr (GDateTime) dt_a = nautilus_file_get_date (file_a, NAUTILUS_DATE_TYPE_MODIFIED);
+    g_autoptr (GDateTime) dt_b = nautilus_file_get_date (file_b, NAUTILUS_DATE_TYPE_MODIFIED);
+
+    return nautilus_date_get_group_key (dt_a) - nautilus_date_get_group_key (dt_b);
+}
+
+/* Used as the section sorter (receives GtkTreeListRow, because
+ * nautilus_view_model_set_section_sorter does NOT wrap it). */
+static gint
+sort_by_date_group_for_section (gconstpointer a,
+                                gconstpointer b,
+                                gpointer      user_data)
+{
+    g_autoptr (NautilusViewItem) item_a = NAUTILUS_VIEW_ITEM (gtk_tree_list_row_get_item ((GtkTreeListRow *) a));
+    g_autoptr (NautilusViewItem) item_b = NAUTILUS_VIEW_ITEM (gtk_tree_list_row_get_item ((GtkTreeListRow *) b));
+    NautilusFile *file_a = nautilus_view_item_get_file (item_a);
+    NautilusFile *file_b = nautilus_view_item_get_file (item_b);
+
+    g_autoptr (GDateTime) dt_a = nautilus_file_get_date (file_a, NAUTILUS_DATE_TYPE_MODIFIED);
+    g_autoptr (GDateTime) dt_b = nautilus_file_get_date (file_b, NAUTILUS_DATE_TYPE_MODIFIED);
+
+    return nautilus_date_get_group_key (dt_a) - nautilus_date_get_group_key (dt_b);
+}
+
+static void
+setup_date_header (GtkSignalListItemFactory *factory,
+                   GtkListHeader            *listheader,
+                   gpointer                  user_data)
+{
+    GtkWidget *label = gtk_label_new (NULL);
+
+    gtk_widget_add_css_class (label, "heading");
+    gtk_label_set_xalign (GTK_LABEL (label), 0.0);
+
+    gtk_list_header_set_child (listheader, label);
+}
+
+static void
+bind_date_header (GtkSignalListItemFactory *factory,
+                  GtkListHeader            *listheader,
+                  gpointer                  user_data)
+{
+    GtkWidget *label = gtk_list_header_get_child (listheader);
+    GtkTreeListRow *row = GTK_TREE_LIST_ROW (gtk_list_header_get_item (listheader));
+    g_autoptr (NautilusViewItem) item = NAUTILUS_VIEW_ITEM (gtk_tree_list_row_get_item (row));
+    NautilusFile *file = nautilus_view_item_get_file (item);
+    g_autoptr (GDateTime) dt = nautilus_file_get_date (file, NAUTILUS_DATE_TYPE_MODIFIED);
+    g_autofree char *text = nautilus_date_get_group_label (dt);
+
+    gtk_label_set_label (GTK_LABEL (label), text);
+}
+
+static void
+scroll_to_top_cb (NautilusListView *self)
+{
+    GtkWidget *sw = nautilus_list_base_get_scrolled_window (NAUTILUS_LIST_BASE (self));
+    GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (sw));
+
+    gtk_adjustment_set_value (vadj, 0);
+}
+
+void
+nautilus_list_view_set_date_grouping (NautilusListView *self,
+                                      gboolean          enabled)
+{
+    NautilusViewModel *model = nautilus_list_base_get_model (NAUTILUS_LIST_BASE (self));
+
+
+    if (enabled)
+    {
+        /* Set section sorter for grouping boundaries.
+         * The section sorter receives GtkTreeListRow (not NautilusViewItem). */
+        g_autoptr (GtkCustomSorter) section_sorter =
+            gtk_custom_sorter_new (sort_by_date_group_for_section, NULL, NULL);
+        nautilus_view_model_set_section_sorter (model, GTK_SORTER (section_sorter));
+
+        /* Replace the main sorter: date group first, then directories first
+         * within each group, then by the column sort (date_modified desc). */
+        g_autoptr (GtkMultiSorter) new_sorter = gtk_multi_sorter_new ();
+        g_autoptr (GtkCustomSorter) date_group_sorter =
+            gtk_custom_sorter_new (sort_by_date_group, NULL, NULL);
+        g_autoptr (GtkCustomSorter) directories_sorter =
+            gtk_custom_sorter_new (sort_directories_func, &self->directories_first, NULL);
+        GtkSorter *column_view_sorter = gtk_column_view_get_sorter (self->view_ui);
+
+        gtk_multi_sorter_append (new_sorter, GTK_SORTER (g_object_ref (date_group_sorter)));
+        gtk_multi_sorter_append (new_sorter, GTK_SORTER (g_object_ref (directories_sorter)));
+        gtk_multi_sorter_append (new_sorter, g_object_ref (column_view_sorter));
+        nautilus_view_model_set_sorter (model, GTK_SORTER (new_sorter));
+
+        /* Set header factory */
+        if (self->date_header_factory == NULL)
+        {
+            self->date_header_factory = gtk_signal_list_item_factory_new ();
+            g_signal_connect (self->date_header_factory, "setup",
+                              G_CALLBACK (setup_date_header), self);
+            g_signal_connect (self->date_header_factory, "bind",
+                              G_CALLBACK (bind_date_header), self);
+        }
+        gtk_column_view_set_header_factory (self->view_ui, self->date_header_factory);
+
+        /* Defer scroll to top until after GTK has laid out the re-sorted items,
+         * so the first section header is visible (not clipped above the viewport). */
+        g_idle_add_once ((GSourceOnceFunc) scroll_to_top_cb, self);
+    }
+    else
+    {
+        nautilus_view_model_set_section_sorter (model, NULL);
+        gtk_column_view_set_header_factory (self->view_ui, NULL);
+
+        /* Restore the original sorter (directories_first + column sort) */
+        nautilus_view_model_set_sorter (model, self->view_model_sorter);
+    }
 }
 
 static void
@@ -1184,6 +1314,7 @@ nautilus_list_view_dispose (GObject *object)
                                           self);
 
     g_clear_object (&self->file_path_base_location);
+    g_clear_object (&self->date_header_factory);
     g_clear_pointer (&self->factory_to_column_map, g_hash_table_destroy);
 
     g_signal_handlers_disconnect_by_func (gtk_column_view_get_sorter (self->view_ui), on_sorter_changed, self);

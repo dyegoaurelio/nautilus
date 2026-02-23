@@ -428,6 +428,87 @@ date_to_str (GDateTime *timestamp,
     return g_steal_pointer (&formatted_utf8);
 }
 
+gint
+nautilus_date_get_group_key (GDateTime *timestamp)
+{
+    if (timestamp == NULL)
+    {
+        return G_MAXINT;
+    }
+
+    g_autoptr (GDateTime) now = g_date_time_new_now_local ();
+    g_autoptr (GDateTime) today_midnight = g_date_time_new_local (
+        g_date_time_get_year (now), g_date_time_get_month (now),
+        g_date_time_get_day_of_month (now), 0, 0, 0);
+    g_autoptr (GDateTime) date_midnight = g_date_time_new_local (
+        g_date_time_get_year (timestamp), g_date_time_get_month (timestamp),
+        g_date_time_get_day_of_month (timestamp), 0, 0, 0);
+
+    GTimeSpan diff = g_date_time_difference (today_midnight, date_midnight);
+    gint days = (gint) (diff / G_TIME_SPAN_DAY);
+
+    if (days <= 0)
+    {
+        return 0;  /* Today (or future) */
+    }
+    if (days == 1)
+    {
+        return 1;  /* Yesterday */
+    }
+    if (days <= 7)
+    {
+        return 2;  /* Previous 7 Days */
+    }
+    if (days <= 30)
+    {
+        return 3;  /* Previous 30 Days */
+    }
+
+    /* Older: group by calendar month — encode as 4 + month distance */
+    gint year_diff = g_date_time_get_year (now) - g_date_time_get_year (timestamp);
+    gint month_diff = g_date_time_get_month (now) - g_date_time_get_month (timestamp);
+    return 4 + (year_diff * 12 + month_diff);
+}
+
+char *
+nautilus_date_get_group_label (GDateTime *timestamp)
+{
+    if (timestamp == NULL)
+    {
+        return g_strdup (_("Unknown Date"));
+    }
+
+    gint key = nautilus_date_get_group_key (timestamp);
+
+    switch (key)
+    {
+        case 0:
+        {
+            return g_strdup (_("Today"));
+        }
+
+        case 1:
+        {
+            return g_strdup (_("Yesterday"));
+        }
+
+        case 2:
+        {
+            return g_strdup (_("Previous 7 Days"));
+        }
+
+        case 3:
+        {
+            return g_strdup (_("Previous 30 Days"));
+        }
+
+        default:
+        {
+            return g_date_time_format (timestamp, "%B %Y");
+        }
+    }
+}
+
 char *
 nautilus_date_to_str (GDateTime *timestamp,
                       gboolean   use_short_format)

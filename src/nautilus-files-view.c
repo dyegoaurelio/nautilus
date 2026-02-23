@@ -9777,6 +9777,18 @@ nautilus_files_view_new (guint               id,
     return view;
 }
 
+void
+nautilus_files_view_set_date_grouping (NautilusFilesView *self,
+                                       gboolean           enabled)
+{
+    g_return_if_fail (NAUTILUS_IS_FILES_VIEW (self));
+
+    if (NAUTILUS_IS_LIST_VIEW (self->list_base))
+    {
+        nautilus_list_view_set_date_grouping (NAUTILUS_LIST_VIEW (self->list_base), enabled);
+    }
+}
+
 NautilusViewModel *
 nautilus_files_view_get_private_model (NautilusFilesView *self)
 {

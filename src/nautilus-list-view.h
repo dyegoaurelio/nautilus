@@ -20,4 +20,7 @@ NautilusListView *nautilus_list_view_new (void);
 
 void nautilus_list_view_present_column_editor (NautilusListView *self);
 
+void nautilus_list_view_set_date_grouping (NautilusListView *self,
+                                           gboolean          enabled);
+
 G_END_DECLS
